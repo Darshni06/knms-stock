@@ -332,16 +332,9 @@ export default function MaterialsPage({ role, initialCatId, classes: classesProp
     else                     await updateItem(activeCatId, itemModal.id, data);
     await loadCategoryData(activeCatId);
   };
-  const handleImport = async (rows) => {
-    for (let i = 0; i < rows.length; i++) {
-      await addItem(activeCatId, {
-        name:          rows[i].name,
-        details:       rows[i].details || "",
-        materialCount: rows[i].materialCount ?? null,
-        order:         (items.length + i + 1) * 10,
-      });
-    }
+  const handleImportDone = async () => {
     await loadCategoryData(activeCatId);
+    setShowImport(false);
   };
 
   const handleItemDelete = async () => {
@@ -580,9 +573,10 @@ export default function MaterialsPage({ role, initialCatId, classes: classesProp
       )}
       {showImport && activeCatId && (
         <ImportItemsModal
+          catId={activeCatId}
           catName={cats.find(c => c.id === activeCatId)?.name || ""}
           onClose={() => setShowImport(false)}
-          onImport={handleImport}
+          onDone={handleImportDone}
         />
       )}
       {confirmDelete && (

@@ -134,6 +134,7 @@ export const setClassStatus = async (catId, itemId, classId, data) => {
       flags:      data.flags      || { broken: false, missing: false, paint: false, purchase: false, repair: false },
       flagCounts: data.flagCounts || { broken: null, missing: null, paint: null, purchase: null, repair: null },
       notes:      data.notes      || "",
+      month:      data.month      || null,   // "YYYY-MM" string, e.g. "2026-11"
       updatedAt:  serverTimestamp(),
     },
     { merge: true }
@@ -147,32 +148,39 @@ export const deleteClassStatus = async (catId, itemId, classId) =>
 // classes array is passed from the UI (scoped to current department)
 export const getIssuesForClass = async (classId) => {
   const cats   = await getCategories();
-  const issues = [];
-  for (const cat of cats) {
-    const items = await getItems(cat.id);
-    for (const item of items) {
-      const snap = await getDoc(
-        doc(db, "categories", cat.id, "items", item.id, "classStatus", classId)
+  // Parallel: fetch all items for all categories at once
+  const allItems = await Promise.all(cats.map(cat => getItems(cat.id)));
+  const issues   = [];
+  await Promise.all(
+    cats.map(async (cat, ci) => {
+      const items = allItems[ci];
+      await Promise.all(
+        items.map(async (item) => {
+          const snap = await getDoc(
+            doc(db, "categories", cat.id, "items", item.id, "classStatus", classId)
+          );
+          if (snap.exists()) {
+            const data          = snap.data();
+            const activeFlags   = Object.entries(data.flags || {}).filter(([, v]) => v);
+            const hasFlagCounts = Object.values(data.flagCounts || {}).some(v => v != null && v > 0);
+            if (activeFlags.length > 0 || hasFlagCounts || data.notes) {
+              issues.push({
+                category: cat.name, categoryIcon: cat.icon,
+                item: item.name, itemDetails: item.details,
+                materialCount: item.materialCount ?? null,
+                classId,
+                flags:      data.flags      || {},
+                flagCounts: data.flagCounts || {},
+                notes:      data.notes      || "",
+                allocated:  data.allocated  ?? null,
+                month:      data.month      || null,
+              });
+            }
+          }
+        })
       );
-      if (snap.exists()) {
-        const data          = snap.data();
-        const activeFlags   = Object.entries(data.flags || {}).filter(([, v]) => v);
-        const hasFlagCounts = Object.values(data.flagCounts || {}).some(v => v != null && v > 0);
-        if (activeFlags.length > 0 || hasFlagCounts || data.notes) {
-          issues.push({
-            category: cat.name, categoryIcon: cat.icon,
-            item: item.name, itemDetails: item.details,
-            materialCount: item.materialCount ?? null,
-            classId,
-            flags:      data.flags      || {},
-            flagCounts: data.flagCounts || {},
-            notes:      data.notes      || "",
-            allocated:  data.allocated  ?? null,
-          });
-        }
-      }
-    }
-  }
+    })
+  );
   return issues;
 };
 
@@ -180,37 +188,91 @@ export const getAllIssues = async (classes) => {
   const CLASS_LIST = classes || [
     "PP-1","PP-2","PP-3","PP-4","PP-5","PP-6","PP-7","PP-8","PP-9","PP-10","Store-PP","KK"
   ];
-  const cats   = await getCategories();
-  const issues = [];
-  for (const cat of cats) {
-    const items = await getItems(cat.id);
-    for (const item of items) {
-      for (const classId of CLASS_LIST) {
-        const snap = await getDoc(
-          doc(db, "categories", cat.id, "items", item.id, "classStatus", classId)
-        );
-        if (snap.exists()) {
-          const data          = snap.data();
-          const activeFlags   = Object.entries(data.flags || {}).filter(([, v]) => v);
-          const hasFlagCounts = Object.values(data.flagCounts || {}).some(v => v != null && v > 0);
-          if (activeFlags.length > 0 || hasFlagCounts) {
-            issues.push({
-              category: cat.name, categoryIcon: cat.icon,
-              categoryId: cat.id, itemId: item.id,
-              item: item.name, itemDetails: item.details,
-              materialCount: item.materialCount ?? null,
-              classId,
-              flags:      data.flags      || {},
-              flagCounts: data.flagCounts || {},
-              notes:      data.notes      || "",
-              allocated:  data.allocated  ?? null,
-            });
-          }
-        }
-      }
-    }
-  }
+  const cats     = await getCategories();
+  // Parallel: fetch all items for all categories
+  const allItems = await Promise.all(cats.map(cat => getItems(cat.id)));
+  const issues   = [];
+  // Parallel: fetch all classStatus docs across all items × classes
+  await Promise.all(
+    cats.map(async (cat, ci) => {
+      const items = allItems[ci];
+      await Promise.all(
+        items.map(async (item) => {
+          await Promise.all(
+            CLASS_LIST.map(async (classId) => {
+              const snap = await getDoc(
+                doc(db, "categories", cat.id, "items", item.id, "classStatus", classId)
+              );
+              if (snap.exists()) {
+                const data          = snap.data();
+                const activeFlags   = Object.entries(data.flags || {}).filter(([, v]) => v);
+                const hasFlagCounts = Object.values(data.flagCounts || {}).some(v => v != null && v > 0);
+                if (activeFlags.length > 0 || hasFlagCounts) {
+                  issues.push({
+                    category: cat.name, categoryIcon: cat.icon,
+                    categoryId: cat.id, itemId: item.id,
+                    item: item.name, itemDetails: item.details,
+                    materialCount: item.materialCount ?? null,
+                    classId,
+                    flags:      data.flags      || {},
+                    flagCounts: data.flagCounts || {},
+                    notes:      data.notes      || "",
+                    allocated:  data.allocated  ?? null,
+                    month:      data.month      || null,
+                  });
+                }
+              }
+            })
+          );
+        })
+      );
+    })
+  );
   return issues;
+};
+
+// ─── Month-wise full data fetch ───────────────────────────────────────────────
+// Returns ALL classStatus entries for all classes, keyed by month.
+// Result shape: { [month]: { [classId]: { [catName]: { [itemName]: { allocated, flagCounts, notes } } } } }
+export const getMonthlyAnalysisData = async (classes) => {
+  const CLASS_LIST = classes || [
+    "PP-1","PP-2","PP-3","PP-4","PP-5","PP-6","PP-7","PP-8","PP-9","PP-10","Store-PP","KK"
+  ];
+  const cats     = await getCategories();
+  const allItems = await Promise.all(cats.map(cat => getItems(cat.id)));
+  // flat list of { cat, item } pairs
+  const pairs = [];
+  cats.forEach((cat, ci) => allItems[ci].forEach(item => pairs.push({ cat, item })));
+
+  // Fetch all in parallel
+  const results = {}; // { month: { classId: { catName: { itemName: {...} } } } }
+
+  await Promise.all(
+    pairs.map(async ({ cat, item }) => {
+      await Promise.all(
+        CLASS_LIST.map(async (classId) => {
+          const snap = await getDoc(
+            doc(db, "categories", cat.id, "items", item.id, "classStatus", classId)
+          );
+          if (!snap.exists()) return;
+          const data  = snap.data();
+          const month = data.month || "No Month";
+          if (!results[month])               results[month] = {};
+          if (!results[month][classId])      results[month][classId] = {};
+          if (!results[month][classId][cat.name]) results[month][classId][cat.name] = {};
+          results[month][classId][cat.name][item.name] = {
+            allocated:    data.allocated  ?? null,
+            flagCounts:   data.flagCounts || {},
+            flags:        data.flags      || {},
+            notes:        data.notes      || "",
+            materialCount: item.materialCount ?? null,
+            details:       item.details || "",
+          };
+        })
+      );
+    })
+  );
+  return results;
 };
 
 // ─── Reset ────────────────────────────────────────────────────────────────────
@@ -259,33 +321,42 @@ export const getAllLogsForExport = async (classId, classes) => {
     "PP-1","PP-2","PP-3","PP-4","PP-5","PP-6","PP-7","PP-8","PP-9","PP-10","Store-PP","KK",
     "P-1","P-2","P-3","P-4","P-5","P-6","P-7","P-8","P-9","Store-P"
   ];
-  const cats = await getCategories();
-  const logs = [];
-  for (const cat of cats) {
-    const items          = await getItems(cat.id);
-    const classesToCheck = classId ? [classId] : CLASS_LIST;
-    for (const item of items) {
-      for (const cls of classesToCheck) {
-        const snap = await getDoc(
-          doc(db, "categories", cat.id, "items", item.id, "classStatus", cls)
-        );
-        if (snap.exists()) {
-          const data = snap.data();
-          logs.push({
-            category:      cat.name,
-            item:          item.name,
-            itemDetails:   item.details      || "",
-            materialCount: item.materialCount ?? null,
-            classId:       cls,
-            allocated:     data.allocated    ?? null,
-            flags:         data.flags        || {},
-            flagCounts:    data.flagCounts   || {},
-            notes:         data.notes        || "",
-          });
-        }
-      }
-    }
-  }
+  const cats           = await getCategories();
+  const allItems       = await Promise.all(cats.map(cat => getItems(cat.id)));
+  const classesToCheck = classId ? [classId] : CLASS_LIST;
+  const logs           = [];
+
+  await Promise.all(
+    cats.map(async (cat, ci) => {
+      const items = allItems[ci];
+      await Promise.all(
+        items.map(async (item) => {
+          await Promise.all(
+            classesToCheck.map(async (cls) => {
+              const snap = await getDoc(
+                doc(db, "categories", cat.id, "items", item.id, "classStatus", cls)
+              );
+              if (snap.exists()) {
+                const data = snap.data();
+                logs.push({
+                  category:      cat.name,
+                  item:          item.name,
+                  itemDetails:   item.details      || "",
+                  materialCount: item.materialCount ?? null,
+                  classId:       cls,
+                  allocated:     data.allocated    ?? null,
+                  flags:         data.flags        || {},
+                  flagCounts:    data.flagCounts   || {},
+                  notes:         data.notes        || "",
+                  month:         data.month        || null,
+                });
+              }
+            })
+          );
+        })
+      );
+    })
+  );
   return logs;
 };
 
@@ -562,9 +633,56 @@ export const seedDatabase = async () => {
   console.log("✅ Seed complete!");
 };
 
+// ─── Bulk import helper (called from ImportItemsModal) ────────────────────────
+// rows: [{ catId, itemName, itemDetails, materialCount, classStatuses: { [classId]: { allocated, flagCounts } } }]
+// month: "YYYY-MM"
+export const bulkImportItems = async (catId, rows, month) => {
+  const CHUNK = 400;
+  const ops   = []; // { type: "setItem"|"setStatus", args }
+
+  for (const row of rows) {
+    // create item doc
+    const itemRef = doc(collection(db, "categories", catId, "items"));
+    ops.push({ type: "setItem", ref: itemRef, data: {
+      name:          row.name,
+      details:       row.details       || "",
+      materialCount: row.materialCount ?? null,
+      order:         Date.now() + ops.length,
+      createdAt:     serverTimestamp(),
+    }});
+    // create classStatus docs for each class that has data
+    if (row.classStatuses) {
+      for (const [classId, status] of Object.entries(row.classStatuses)) {
+        const flags = {
+          broken:   (status.flagCounts?.broken   ?? 0) > 0,
+          missing:  (status.flagCounts?.missing  ?? 0) > 0,
+          paint:    (status.flagCounts?.paint    ?? 0) > 0,
+          purchase: (status.flagCounts?.purchase ?? 0) > 0,
+          repair:   (status.flagCounts?.repair   ?? 0) > 0,
+        };
+        ops.push({ type: "setStatus", ref: doc(db, "categories", catId, "items", itemRef.id, "classStatus", classId), data: {
+          allocated:  status.allocated  ?? null,
+          flagCounts: status.flagCounts || {},
+          flags,
+          notes:      status.notes      || "",
+          month:      month             || null,
+          updatedAt:  serverTimestamp(),
+        }});
+      }
+    }
+  }
+
+  for (let i = 0; i < ops.length; i += CHUNK) {
+    const batch = writeBatch(db);
+    ops.slice(i, i + CHUNK).forEach(op => batch.set(op.ref, op.data));
+    await batch.commit();
+  }
+};
+
 if (typeof window !== "undefined") {
-  window.seedDatabase         = seedDatabase;
-  window.resetClassData       = resetClassData;
-  window.resetAllData         = resetAllData;
-  window.getAllLogsForExport   = getAllLogsForExport;
+  window.seedDatabase           = seedDatabase;
+  window.resetClassData         = resetClassData;
+  window.resetAllData           = resetAllData;
+  window.getAllLogsForExport     = getAllLogsForExport;
+  window.getMonthlyAnalysisData = getMonthlyAnalysisData;
 }
